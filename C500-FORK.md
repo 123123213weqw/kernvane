@@ -44,3 +44,6 @@ be reviewed separately and target the appropriate upstream branch.
 The copied GitHub Actions workflows are not enabled on this fork. Configure
 fork-specific runners and checks before enabling them. A baseline source tag
 does not imply a tested or published wheel.
+
+The full engine/backend integration has a separate
+[build and smoke-test guide](docs/developing/kernvane_stack.md).
