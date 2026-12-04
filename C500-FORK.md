@@ -1,6 +1,6 @@
-# vLLM-MetaX Peak
+# Kernvane
 
-Peak is a community fork focused on maximizing inference performance,
+Kernvane is a community project for inference performance engineering,
 starting with C500 on the upstream 0.33 development baseline. It builds on the
 [MetaX plugin](https://github.com/MetaX-MACA/vLLM-metax), not an official MetaX
 release or a fork of the vLLM core repository. The upstream history and license
@@ -21,8 +21,8 @@ are retained.
 To start a change locally, use `main` as the base:
 
 ```sh
-git clone https://github.com/123123213weqw/vllm-metax-peak.git
-cd vllm-metax-peak
+git clone https://github.com/123123213weqw/kernvane.git
+cd kernvane
 git remote add upstream https://github.com/MetaX-MACA/vLLM-metax.git
 git switch -c perf/my-change
 ```
