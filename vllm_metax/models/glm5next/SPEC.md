@@ -82,3 +82,23 @@ The target top-k width contract remains `round_up(index_topk + index_kpool -
 - Final model e2e and batched evidence are recorded in validation.
 - Revisit CUDA-only KDA/mHC and FP8/FP4 branches on explicitly supported
   hardware.
+
+### Fused paged slot mapping for plain BF16 decode
+
+Set `VLLM_METAX_KPOOL_PAGED_DECODE=1` to opt in to fusing KPool4 expansion,
+tail append, page-table mapping, and graph padding for the NoPE INT8
+indexer with 2,048 selected token slots. The picker, its logits, and the
+ordinary logical buffer are unchanged. The sparse BF16 paged kernel reads
+ordered slots `page * block_size + token % block_size`, not offsets into
+the flat view used by sparse prefill. The launch reads live request IDs
+and the query boundary, and retains interior holes and the tail position.
+
+The producer and FlashMLA consumer use the same metadata gate and
+existing index-group output buffer on the current stream. Only pure
+decode with exactly one active query row in a single-layer index group is
+eligible. Batches with two or more decode rows always retain the original path.
+Prefills, mixed batches, speculative layouts, context parallelism, piecewise
+graphs, host-cache staging, and non-BF16 MLA caches also retain the original
+path. The option defaults to off.
+
+See the [B1 validation results](../../../docs/developing/model/kpool-paged-decode-b1.md) for the test protocol and measurements.

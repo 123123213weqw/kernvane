@@ -146,9 +146,11 @@ def sparse_attn_indexer_kpool(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_kv_cache_interleave_size: int = 1,
+    paged_decode_mla_layer: str | None = None,
 ) -> torch.Tensor:
+    forward_context = get_forward_context()
     # careful! this will be None in dummy run
-    attn_metadata = get_forward_context().attn_metadata
+    attn_metadata = forward_context.attn_metadata
     use_bf16_cache = q_quant.dtype in (torch.bfloat16, torch.float16)
     use_int8_cache = q_quant.dtype == torch.int8
     fp8_dtype = current_platform.fp8_dtype()
@@ -302,7 +304,24 @@ def sparse_attn_indexer_kpool(
                 scale_fmt or "bf16",
             )
 
-    topk_indices_buffer[: hidden_states.shape[0]] = -1
+    paged_decode = None
+    if paged_decode_mla_layer is not None and positions is not None:
+        from vllm_metax.v1.attention.backends.mla.flashmla_sparse import (
+            FlashMLASparseImpl,
+        )
+
+        mla_layer = forward_context.no_compile_layers[paged_decode_mla_layer]
+        if isinstance(mla_layer.impl, FlashMLASparseImpl):
+            paged_decode = mla_layer.impl.kpool_paged_decode_output(
+                attn_metadata.get(paged_decode_mla_layer),
+                attn_metadata_narrowed,
+                num_decode_tokens,
+                mla_layer.kv_cache,
+            )
+    if paged_decode is None:
+        topk_indices_buffer[: hidden_states.shape[0]] = -1
+    elif hidden_states.shape[0] > num_decode_tokens:
+        topk_indices_buffer[num_decode_tokens : hidden_states.shape[0]] = -1
     if has_prefill:
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
@@ -710,6 +729,26 @@ def sparse_attn_indexer_kpool(
             pool_cp_interleave,
         )
 
+        if paged_decode is not None:
+            from vllm_metax.models.glm5next.metax.ops.kpool_paged_decode import (
+                expand_kpool4_to_paged_decode,
+            )
+
+            assert positions is not None
+            paged, mla_metadata, num_cache_blocks = paged_decode
+            expand_kpool4_to_paged_decode(
+                topk_dst,
+                positions,
+                mla_metadata.req_id_per_token,
+                mla_metadata.query_start_loc,
+                mla_metadata.block_table,
+                topk_indices_buffer[:num_rows],
+                paged,
+                block_size=mla_metadata.block_size,
+                num_cache_blocks=num_cache_blocks,
+            )
+            return topk_indices_buffer
+
         # Resolve to token-level indices in the output buffer.
         if index_kpool > 1:
             pool_ids = pool_topk.to(torch.int64)
@@ -929,6 +968,7 @@ class MacaSparseAttnIndexerKpool(SparseAttnIndexerKpool):
         self.topk_indices_buffer = topk_indices_buffer
         self.skip_k_cache_insert = skip_k_cache_insert
         self.use_fp4_cache = use_fp4_cache
+        self.paged_decode_mla_layer: str | None = None
         if current_platform.is_cuda() and not has_deep_gemm():
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM to be installed."
@@ -1008,4 +1048,5 @@ class MacaSparseAttnIndexerKpool(SparseAttnIndexerKpool):
             self.dcp_rank,
             self.dcp_world_size,
             self.cp_kv_cache_interleave_size,
+            self.paged_decode_mla_layer,
         )
