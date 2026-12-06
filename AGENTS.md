@@ -15,10 +15,12 @@ references; load only workflows relevant to the user's request.
 - Do not submit a standalone change for a typo, isolated style fix or other
   mechanical cleanup. Bundle low-value cleanup with substantive work unless the
   user explicitly asks for the cleanup itself.
-- A person must own and be able to explain the change end-to-end. AI tools may
-  assist with the implementation and review, but they cannot be the accountable
-  author. The human owner must review every changed line and run the required
-  validation.
+- A human repository maintainer owns the change and remains accountable for it.
+  With that maintainer's explicit integration authorization, an assistant may
+  implement and merge a change after independent review of the final diff and
+  successful completion of the required validation. The implementer may not
+  approve its own change, and the maintainer does not need to repeat a review
+  or validation that has already been completed and recorded.
 - Before opening or updating any pull request, including a draft, run
   `pre-commit run --all-files` against the final submitted tree. If hooks modify files,
   include those changes and rerun until the command passes with no uncommitted hook
