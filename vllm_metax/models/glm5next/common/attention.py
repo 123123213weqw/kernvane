@@ -680,6 +680,11 @@ class Glm5NextMLAAttention(nn.Module):
             skip_topk=False,
             fuse_qkv_rmsnorm=True,
         )
+        mla_layer = self.mla_attn.mla_attn
+        if self.indexer is not None and getattr(
+            mla_layer.impl, "enable_kpool_paged_decode", False
+        ):
+            self.indexer.indexer_op.paged_decode_mla_layer = mla_layer.layer_name
 
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
