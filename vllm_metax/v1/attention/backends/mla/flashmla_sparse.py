@@ -14,6 +14,7 @@ from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
+from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -52,6 +53,7 @@ from vllm.v1.attention.backends.utils import (
     reshape_query_for_spec_decode,
     split_prefill_chunks,
 )
+from vllm_metax.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm_metax.v1.attention.ops.flashmla import (
     FlashMLASchedMeta,
     flash_mla_sparse_fwd,
@@ -1013,6 +1015,9 @@ class FlashMLASparseImpl(
         self._sparse_mla_index_group_use_main_stream = (
             os.getenv("VLLM_METAX_SPARSE_MLA_INDEX_GROUP_USE_MAIN_STREAM", "1") == "1"
         )
+        self.enable_kpool_paged_decode = (
+            os.getenv("VLLM_METAX_KPOOL_PAGED_DECODE", "0") == "1"
+        )
         self.softmax_scale = scale
         # Prefill BF16 kernel requires 64 heads on Hopper and Blackwell.
         self.prefill_padding = 64
@@ -1211,6 +1216,73 @@ class FlashMLASparseImpl(
                 result.masked_fill_((counts == 0)[:, None, None], 0)
                 out[tokens] = result
         return out, lse
+
+    def kpool_paged_decode_output(
+        self,
+        attn_metadata: object,
+        indexer_metadata: object,
+        rows: int,
+        kv_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, FlashMLASparseBF16Metadata, int] | None:
+        """Use identical producer and consumer gates; no host-side ready state."""
+        if rows != 1:
+            return None
+
+        group = self.index_group
+        indexer = self._indexer
+        if not (
+            self.enable_kpool_paged_decode
+            and not in_piecewise_cudagraph()
+            and self._sparse_mla_index_group_use_main_stream
+            and self.dcp_world_size == 1
+            and self.qk_rope_head_dim == 0
+            and getattr(indexer, "index_kpool", None) == 4
+            and getattr(indexer, "indexer_kv_dtype", None) == "int8"
+            and getattr(indexer, "topk_tokens", None) == 2048
+            and type(group) is SparseMLAIndexGroup
+            and group.num_layers == 1
+            and group.has_indexer
+            and isinstance(attn_metadata, FlashMLASparseBF16Metadata)
+            and isinstance(indexer_metadata, DeepseekV32IndexerMetadata)
+            and not attn_metadata.bf16_use_mixed_batch
+            and isinstance(
+                attn_metadata.bf16_extra_metadata,
+                FlashMLASparseBF16Metadata.BF16SeparatePrefillDecode,
+            )
+        ):
+            return None
+
+        mla_decode = attn_metadata.bf16_extra_metadata.decode
+        index_decode = indexer_metadata.decode
+        if not (
+            mla_decode is not None
+            and mla_decode.decode_query_len == 1
+            and index_decode is not None
+            and index_decode.decode_lens.numel() == rows
+            and index_decode.write_max_decode_len == 1
+            and attn_metadata.max_query_len == 1
+            and not index_decode.requires_padding
+            and attn_metadata.num_prefills == indexer_metadata.num_prefills == 0
+            and attn_metadata.num_actual_tokens
+            == attn_metadata.num_decode_tokens
+            == indexer_metadata.num_decode_tokens
+            == indexer_metadata.num_decodes
+            == rows
+            and indexer_metadata.max_seq_len > 2048  # common short-decode shortcut
+            and attn_metadata.query_start_loc.numel() == rows + 1
+            and attn_metadata.req_id_per_token.numel() >= rows
+            and attn_metadata.block_table.shape[0] >= rows
+            and attn_metadata.block_table.stride(1) == 1
+            and kv_cache.ndim == 3
+            and kv_cache.dtype == torch.bfloat16
+            and kv_cache.shape[1] == attn_metadata.block_size
+            and (kv_cache.shape[0] * attn_metadata.block_size) < 2**31
+            and 0 < rows <= group.physical_topk_indices.shape[0]
+            and group.logical_topk_indices.shape[1] == 2176
+            and group.logical_topk_indices.is_contiguous()
+        ):
+            return None
+        return group.physical_topk_indices[:rows], attn_metadata, kv_cache.shape[0]
 
     def _convert_logical_to_physical_topk(
         self,
@@ -1450,7 +1522,24 @@ class FlashMLASparseImpl(
             # The paged kernel handles cache strides; decode indices encode
             # page * block_size + offset. Preserve the original request-local
             # topk_indices for the separate prefill physical-row conversion.
-            if num_decode_tokens == attn_metadata.num_actual_tokens:
+            paged_decode = None
+            if self.enable_kpool_paged_decode and num_prefill_tokens == 0:
+                indexer_op = getattr(self._indexer, "indexer_op", None)
+                if (
+                    indexer_op is not None
+                    and getattr(indexer_op, "paged_decode_mla_layer", None) is not None
+                ):
+                    all_metadata = get_forward_context().attn_metadata
+                    if isinstance(all_metadata, dict):
+                        paged_decode = self.kpool_paged_decode_output(
+                            attn_metadata,
+                            all_metadata.get(indexer_op.k_cache.prefix),
+                            num_decode_tokens,
+                            kv_c_and_k_pe_cache,
+                        )
+            if paged_decode is not None:
+                decode_indices, _, _ = paged_decode
+            elif num_decode_tokens == attn_metadata.num_actual_tokens:
                 # v0.30.0 shares one conversion among layers consuming the
                 # same indexer result. Decode uses paged slots, not flat rows.
                 decode_indices = self._convert_logical_to_physical_topk(
@@ -1471,11 +1560,12 @@ class FlashMLASparseImpl(
             # NOTE(metax): Mask after the shared conversion. Its side stream
             # waits for the indexer's ready event, which precedes forward_mqa;
             # a newly masked logical tensor would race that conversion.
-            decode_padding = (
-                torch.arange(num_decode_tokens, device=q.device)
-                >= attn_metadata.query_start_loc[-1]
-            )
-            decode_indices = decode_indices.masked_fill(decode_padding[:, None], -1)
+            if paged_decode is None:
+                decode_padding = (
+                    torch.arange(num_decode_tokens, device=q.device)
+                    >= attn_metadata.query_start_loc[-1]
+                )
+                decode_indices = decode_indices.masked_fill(decode_padding[:, None], -1)
 
         def _bf16_decode(q: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
             # Reshape q: (num_decode_tokens, num_heads, head_dim)
