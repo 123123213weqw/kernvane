@@ -1436,6 +1436,49 @@ class FlashMLASparseImpl(
                 return_valid_counts=True,
             )
 
+        if (
+            os.environ.get("KERNVANE_SAGE21_DENSE_MLA_2K", "0") == "1"
+            and decode_out is None
+            and attn_metadata.num_decode_tokens == 0
+            and attn_metadata.num_prefills == 1
+            and attn_metadata.prefill is not None
+            and attn_metadata.prefill.chunked_context is None
+            and not uses_host_cache
+            and self.dcp_world_size == 1
+            and actual_num_heads == 16
+            and q.shape[-1] == 512
+            and q.shape[0] >= 64
+        ):
+            from flash_attn import flash_attn_varlen_func
+
+            ntok = q.shape[0]
+            t_dense = min(ntok, attn_metadata.topk_tokens)
+            kv2d = kv_rows.view(-1, 512)
+            slots = attn_metadata.slot_mapping[:t_dense]
+            kv_d = kv2d.index_select(0, slots).unsqueeze(1)
+            q_d = q[:t_dense, :actual_num_heads].contiguous()
+            cu = torch.tensor([0, t_dense], device=q.device, dtype=torch.int32)
+            out_d = flash_attn_varlen_func(
+                q_d,
+                kv_d,
+                kv_d,
+                cu,
+                cu,
+                t_dense,
+                t_dense,
+                softmax_scale=self.softmax_scale,
+                causal=True,
+            )
+            if t_dense == ntok:
+                return out_d, None
+            out_s, _ = self._bf16_flash_mla_kernel(
+                q[t_dense:],
+                kv_rows,
+                topk_indices[t_dense:],
+                topk_length[t_dense:] if topk_length is not None else None,
+                actual_num_heads,
+            )
+            return torch.cat([out_d, out_s], dim=0), None
         attn_out, lse = self._bf16_flash_mla_kernel(
             q,
             kv_rows,
@@ -1624,13 +1667,57 @@ class FlashMLASparseImpl(
                     NUM_TOPK_TOKENS=topk_indices.shape[1],
                     return_valid_counts=True,
                 )
-                prefill_out, _ = self._bf16_flash_mla_kernel(
-                    q[num_decode_tokens:],
-                    kv_rows,
-                    prefill_indices,
-                    topk_length=topk_length,
-                    actual_num_heads=actual_num_heads,
-                )
+                if (
+                    os.environ.get("KERNVANE_SAGE21_DENSE_MLA_2K", "0") == "1"
+                    and num_decode_tokens == 0
+                    and attn_metadata.num_prefills == 1
+                    and attn_metadata.prefill is not None
+                    and attn_metadata.prefill.chunked_context is None
+                    and self.dcp_world_size == 1
+                    and actual_num_heads == 16
+                    and q.shape[-1] == 512
+                    and num_prefill_tokens >= 64
+                ):
+                    from flash_attn import flash_attn_varlen_func
+
+                    t_dense = min(num_prefill_tokens, attn_metadata.topk_tokens)
+                    kv2d = kv_rows.view(-1, 512)
+                    slots = attn_metadata.slot_mapping[:t_dense]
+                    kv_d = kv2d.index_select(0, slots).unsqueeze(1)
+                    q_d = q[:t_dense, :actual_num_heads].contiguous()
+                    cu = torch.tensor([0, t_dense], device=q.device, dtype=torch.int32)
+                    out_d = flash_attn_varlen_func(
+                        q_d,
+                        kv_d,
+                        kv_d,
+                        cu,
+                        cu,
+                        t_dense,
+                        t_dense,
+                        softmax_scale=self.softmax_scale,
+                        causal=True,
+                    )
+                    if t_dense == num_prefill_tokens:
+                        prefill_out = out_d
+                    else:
+                        out_s, _ = self._bf16_flash_mla_kernel(
+                            q[t_dense:],
+                            kv_rows,
+                            prefill_indices[t_dense:],
+                            topk_length=topk_length[t_dense:]
+                            if topk_length is not None
+                            else None,
+                            actual_num_heads=actual_num_heads,
+                        )
+                        prefill_out = torch.cat([out_d, out_s], dim=0)
+                else:
+                    prefill_out, _ = self._bf16_flash_mla_kernel(
+                        q[num_decode_tokens:],
+                        kv_rows,
+                        prefill_indices,
+                        topk_length=topk_length,
+                        actual_num_heads=actual_num_heads,
+                    )
                 attn_out[num_decode_tokens:] = prefill_out
 
         return attn_out

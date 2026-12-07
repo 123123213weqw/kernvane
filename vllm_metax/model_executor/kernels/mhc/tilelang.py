@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+
 import torch
 
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -381,6 +383,22 @@ def mhc_fused_post_pre_delayed_tilelang(
             hc_mult,
             hidden_size,
             mix_size,
+        )
+    elif (
+        os.environ.get("KERNVANE_SAGE21_FAST_MHC", "0") == "1"
+        and num_tokens >= 1024
+        and hc_mult == 4
+        and hidden_size == 4096
+        and mix_size == 24
+        and x.dtype == torch.bfloat16
+        and fn.dtype == torch.float32
+    ):
+        from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+            fast_mhc_post_and_prenorm,
+        )
+
+        residual_cur, mixes, sqrsum = fast_mhc_post_and_prenorm(
+            comb_res_mix, residual, post_layer_mix, x, fn
         )
     else:
         residual_cur = torch.empty_like(residual)
@@ -929,23 +947,43 @@ def mhc_fused_post_pre_tilelang(
             norm_eps=norm_eps,
         )
     else:
-        residual_cur = torch.empty_like(residual_flat)
-        _MHC_POST_TILELANG_KERNEL(
-            comb_res_mix_flat,
-            residual_flat,
-            post_layer_mix_flat,
-            x_flat,
-            residual_cur,
-            residual.shape[-2],
-            residual.shape[-1],
-            split_h=(comb_res_mix_flat.shape[0] <= 32),
-        )
-        gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
-            residual_cur.view(num_tokens, hc_mult * hidden_size),
-            fn,
-            hidden_size=hidden_size,
-            hc_mult=hc_mult,
-        )
+        if (
+            os.environ.get("KERNVANE_SAGE21_FAST_MHC", "0") == "1"
+            and hc_mult == 4
+            and num_tokens >= 256
+            and hidden_size % 512 == 0
+            and x_flat.dtype == torch.bfloat16
+            and fn.dtype == torch.float32
+        ):
+            from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+                fast_mhc_post_and_prenorm,
+            )
+
+            residual_cur, gemm_out_mul, gemm_out_sqrsum = fast_mhc_post_and_prenorm(
+                comb_res_mix_flat,
+                residual_flat,
+                post_layer_mix_flat,
+                x_flat,
+                fn,
+            )
+        else:
+            residual_cur = torch.empty_like(residual_flat)
+            _MHC_POST_TILELANG_KERNEL(
+                comb_res_mix_flat,
+                residual_flat,
+                post_layer_mix_flat,
+                x_flat,
+                residual_cur,
+                residual.shape[-2],
+                residual.shape[-1],
+                split_h=(comb_res_mix_flat.shape[0] <= 32),
+            )
+            gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
+                residual_cur.view(num_tokens, hc_mult * hidden_size),
+                fn,
+                hidden_size=hidden_size,
+                hc_mult=hc_mult,
+            )
         _MHC_PRE_BIG_FUSE_TILELANG_KERNEL(
             gemm_out_mul,
             gemm_out_sqrsum,
