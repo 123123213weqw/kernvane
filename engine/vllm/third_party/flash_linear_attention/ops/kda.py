@@ -9,6 +9,8 @@
 # ruff: noqa: E501
 
 
+import os
+
 import torch
 import torch.nn as nn
 
@@ -526,6 +528,33 @@ class FusedRMSNormGated(CustomOp):
             prenorm=prenorm,
             residual_in_fp32=residual_in_fp32,
         )
+
+    def forward_oot(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor:
+        if (
+            os.environ.get("KERNVANE_SAGE21_FAST_RMSNORM_GATED", "0") == "1"
+            and residual is None
+            and not prenorm
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and g.dtype == torch.bfloat16
+            and x.shape[-1] == 128
+            and (self.weight is None or self.weight.dtype == torch.bfloat16)
+        ):
+            from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+                fused_rms_norm_gated_maca,
+            )
+
+            return fused_rms_norm_gated_maca(
+                x, g, self.weight, eps=self.eps, activation=self.activation
+            )
+        return self.forward_native(x, g, residual, prenorm, residual_in_fp32)
 
     def forward_xpu(
         self,

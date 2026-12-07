@@ -203,6 +203,7 @@ return curr_o @ W_O
 import functools
 import itertools
 import math
+import os
 from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -1759,6 +1760,20 @@ def _use_masked_mha(
     seq_len: int,
     has_context: bool,
 ) -> bool:
+    if (
+        os.environ.get("KERNVANE_SAGE21_MASKED_MHA", "0") == "1"
+        and current_platform.is_maca()
+        and (qk_head_dim, v_head_dim) == (256, 256)
+        and backend_name == "FLASHMLA_SPARSE"
+        and tensor_parallel_size == 4
+    ):
+        if not has_context:
+            return seq_len <= 48 * 1024
+        if seq_len <= 34 * 1024:
+            return query_len >= 1024
+        if seq_len <= 64 * 1024:
+            return query_len >= 4096
+        return False
     if backend_name == "FLASH_ATTN_MLA_SPARSE_FA4":
         # Its prefill batches run on FlashInfer's kernel, so it shares those rows.
         backend_name = "FLASHINFER_MLA_SPARSE"

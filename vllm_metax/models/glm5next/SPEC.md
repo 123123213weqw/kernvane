@@ -102,3 +102,28 @@ graphs, host-cache staging, and non-BF16 MLA caches also retain the original
 path. The option defaults to off.
 
 See the [B1 validation results](../../../docs/developing/model/kpool-paged-decode-b1.md) for the test protocol and measurements.
+
+### Opt-in Prefill kernels
+
+All Prefill kernel accelerations default to off and can be enabled per worker
+(typically on the Prefill worker in a disaggregated deployment):
+
+- `KERNVANE_SAGE21_MASKED_MHA=1`: native block-skipping CTK64/CTA_Q128 Masked
+  MHA (`D=256`) for BF16 TP4 sparse MLA prefill (`<= 48K` pure prefill,
+  `<= 34K` chunked with `q >= 1024`, `<= 64K` chunked with `q >= 4096`).
+- `KERNVANE_SAGE21_FAST_KDA_KKT=1`: balanced 10-pair Tensor-Core KDA
+  intra-chunk KKT kernel (`BT=64, K=128`).
+- `KERNVANE_SAGE21_FAST_SOLVE_TRIL=1`: parallel 4-block `16x16` triangular
+  inverse and merge (`BT=64`).
+- `KERNVANE_SAGE21_FAST_MHC=1`: fused Triton mHC post-update + squared-sum
+  with cached BF16 prenorm GEMM (`hc_mult=4`).
+- `KERNVANE_SAGE21_FAST_RMSNORM_GATED=1`: fused Triton `FusedRMSNormGated`
+  (`D=128`, BF16).
+- `KERNVANE_SAGE21_FAST_MOE_SUM=1`: vectorized Triton top-8 MoE reduction
+  (`H=4096`, `T >= 256`).
+- `KERNVANE_SAGE21_W4A8_A2=1`: multi-row CTA SwiGLU + per-route symmetric INT8
+  activation quantization for TP4 W4A8 MoE (`N=1024`, `clamp_limit=10.0`).
+- `KERNVANE_SAGE21_DENSE_MLA_2K=1`: dense causal FlashAttention prefix fast
+  path for single-request non-chunked sparse MLA prefill.
+
+See [glm5next-prefill-kernels.md](../../../docs/developing/model/glm5next-prefill-kernels.md) for configuration and measured results.

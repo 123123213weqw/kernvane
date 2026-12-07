@@ -3,6 +3,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton-based MoE expert implementations."""
 
+import os
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -80,6 +82,9 @@ if mx_envs.USE_PRECOMPILED_KERNEL:
 else:
     fused_moe_triton_kernel = None
     fused_moe_triton_kernel_gptq_awq = None
+
+
+_SAGE_W4A8_A2 = os.environ.get("KERNVANE_SAGE21_W4A8_A2") == "1"
 
 
 class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
@@ -573,6 +578,29 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 )
 
         a2q_scale: torch.Tensor | None = None
+        # Keep the normal workspace/activation contract for unsupported layouts.
+        sage_a2 = (
+            _SAGE_W4A8_A2
+            and type(self) is TritonExperts
+            and current_platform.is_maca()
+            and not current_platform.is_cuda()
+            and mx_envs.MACA_VLLM_ENABLE_MCTLASS_FUSED_MOE
+            and activation == MoEActivation.SILU
+            and getattr(self.quant_config, "use_int4_w4a8", False)
+            and self.quant_dtype in (torch.int8, "int8")
+            and self.block_shape is None
+            and self.per_act_token_quant
+            and not self.quantization_emulation
+            and a2_scale is None
+            and expert_map is None
+            and lora_context is None
+            and not hooked
+            and (num_align_experts, top_k_num, K, N) == (288, 8, 4096, 1024)
+            and self.activation_config.clamp_limit == 10.0
+            and intermediate_cache1.dtype == torch.bfloat16
+            and intermediate_cache1.is_cuda
+            and intermediate_cache1.is_contiguous()
+        )
 
         # Fuse SiLU+Mul + FP8 block quantize into a single kernel
         # when conditions permit (gated SiLU, fp8 block quant with
@@ -609,6 +637,14 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 group_size=128,
                 quant_dtype=current_platform.fp8_dtype(),
                 clamp_limit=float(limit),
+            )
+        elif sage_a2:
+            from vllm_metax.model_executor.layers.fused_moe.sage_w4a8_a2 import (
+                clamped_swiglu_int8,
+            )
+
+            qintermediate_cache2, a2q_scale = clamped_swiglu_int8(
+                intermediate_cache1.view(-1, N)
             )
         else:
             self.activation(
@@ -761,6 +797,22 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     ) -> None:
         if expert_map is not None:
             ops.moe_sum(input, output, topk_ids, expert_map)
+        elif (
+            os.environ.get("KERNVANE_SAGE21_FAST_MOE_SUM", "0") == "1"
+            and input.ndim == 3
+            and input.shape[1] == 8
+            and input.shape[2] == 4096
+            and input.shape[0] >= 256
+            and input.dtype == torch.bfloat16
+            and output.dtype == torch.bfloat16
+            and input.is_contiguous()
+            and output.is_contiguous()
+        ):
+            from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+                fast_moe_sum8,
+            )
+
+            fast_moe_sum8(input, output)
         else:
             ops.moe_sum(input, output)
 
