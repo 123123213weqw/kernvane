@@ -3,6 +3,7 @@
 """Opt-in Prefill kernels for GLM-5 Next / Sage21 on MACA."""
 
 import os
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -361,16 +362,24 @@ def _mhc_post_sqrsum_kernel(
         r3 = tl.load(res_in_ptr + r_base + 3 * H + offs).to(tl.float32)
 
         v0 = tl.math.fma(
-            c30, r3, tl.math.fma(c20, r2, tl.math.fma(c10, r1, tl.math.fma(c00, r0, p0 * xv)))
+            c30,
+            r3,
+            tl.math.fma(c20, r2, tl.math.fma(c10, r1, tl.math.fma(c00, r0, p0 * xv))),
         )
         v1 = tl.math.fma(
-            c31, r3, tl.math.fma(c21, r2, tl.math.fma(c11, r1, tl.math.fma(c01, r0, p1 * xv)))
+            c31,
+            r3,
+            tl.math.fma(c21, r2, tl.math.fma(c11, r1, tl.math.fma(c01, r0, p1 * xv))),
         )
         v2 = tl.math.fma(
-            c32, r3, tl.math.fma(c22, r2, tl.math.fma(c12, r1, tl.math.fma(c02, r0, p2 * xv)))
+            c32,
+            r3,
+            tl.math.fma(c22, r2, tl.math.fma(c12, r1, tl.math.fma(c02, r0, p2 * xv))),
         )
         v3 = tl.math.fma(
-            c33, r3, tl.math.fma(c23, r2, tl.math.fma(c13, r1, tl.math.fma(c03, r0, p3 * xv)))
+            c33,
+            r3,
+            tl.math.fma(c23, r2, tl.math.fma(c13, r1, tl.math.fma(c03, r0, p3 * xv))),
         )
 
         o0 = v0.to(tl.bfloat16)
@@ -392,7 +401,33 @@ def _mhc_post_sqrsum_kernel(
     tl.store(sqr_ptr + t, tl.sum(sqr_acc, axis=0))
 
 
-_FN_BF16_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
+# One projection weight per mHC layer, so the cache holds one entry per layer and
+# is bounded. Entries are keyed by object identity and guarded by a weak
+# reference: a freed tensor's id can be handed to a later allocation, and a stale
+# entry would then return the transpose of a different weight.
+_FN_BF16_CACHE: dict[int, tuple[weakref.ref, int, torch.Tensor]] = {}
+_FN_BF16_CACHE_LIMIT = 128
+
+
+def _cached_fn_bf16_t(
+    fn: torch.Tensor, hc_mult: int, hidden_size: int, mix_size: int
+) -> torch.Tensor:
+    """FP32 `fn` transposed to a contiguous BF16 [hc_mult * hidden_size, mix_size]."""
+    shape = (hc_mult * hidden_size, mix_size)
+    hit = _FN_BF16_CACHE.get(id(fn))
+    if hit is not None:
+        ref, version, cached = hit
+        owner = ref()
+        if owner is fn and version == owner._version and cached.shape == shape:
+            return cached
+    if len(_FN_BF16_CACHE) >= _FN_BF16_CACHE_LIMIT:
+        for key in [k for k, (ref, _, _) in _FN_BF16_CACHE.items() if ref() is None]:
+            del _FN_BF16_CACHE[key]
+        while len(_FN_BF16_CACHE) >= _FN_BF16_CACHE_LIMIT:
+            del _FN_BF16_CACHE[next(iter(_FN_BF16_CACHE))]
+    fn_bf16_t = fn.to(torch.bfloat16).t().contiguous()
+    _FN_BF16_CACHE[id(fn)] = (weakref.ref(fn), fn._version, fn_bf16_t)
+    return fn_bf16_t
 
 
 def fast_mhc_post_and_prenorm(
@@ -423,12 +458,7 @@ def fast_mhc_post_and_prenorm(
         num_warps=4,
     )
 
-    dev_idx = fn.device.index if fn.device.index is not None else -1
-    key = (fn.data_ptr(), fn._version, dev_idx)
-    fn_bf16_t = _FN_BF16_CACHE.get(key)
-    if fn_bf16_t is None or fn_bf16_t.shape != (hc_mult * hidden_size, mix_size):
-        fn_bf16_t = fn.to(torch.bfloat16).t().contiguous()
-        _FN_BF16_CACHE[key] = fn_bf16_t
+    fn_bf16_t = _cached_fn_bf16_t(fn, hc_mult, hidden_size, mix_size)
 
     mm_bf16 = torch.matmul(
         residual_cur.view(num_tokens, hc_mult * hidden_size), fn_bf16_t
@@ -711,7 +741,11 @@ def fast_solve_tril_64(
         )
 
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    if cu_seqlens is None:
+        NT = triton.cdiv(T, BT)
+    else:
+        assert chunk_indices is not None
+        NT = len(chunk_indices)
     Ai = torch.empty((B, T, H, BT), dtype=output_dtype, device=A.device)
     _fast_solve_tril_64_kernel[(NT, B * H)](
         A,
@@ -738,7 +772,9 @@ def _get_masked_mha_ext() -> Any:
     if _MASKED_MHA_EXT is not None:
         return _MASKED_MHA_EXT
     try:
-        from vllm_metax.models.glm5next.metax import _sage21_masked_mha_ctk64
+        from vllm_metax.models.glm5next.metax import (  # type: ignore[attr-defined]
+            _sage21_masked_mha_ctk64,
+        )
 
         _MASKED_MHA_EXT = _sage21_masked_mha_ctk64
         return _MASKED_MHA_EXT
@@ -772,6 +808,58 @@ def _get_masked_mha_ext() -> Any:
         verbose=False,
     )
     return _MASKED_MHA_EXT
+
+
+# row_req / row_qtile / req_indices / qo_tile_indices are a pure function of the
+# per-request query lengths, and every sparse-attention layer of one Prefill step
+# calls the wrapper below with the same list. Rebuilding them costs 1.0 ms for a
+# single request and up to 4.0 ms for 32, so the last two sets are reused. The
+# extension only reads these tensors.
+_MHA_INDEX_CACHE: dict[tuple[tuple[int, ...], int, str], tuple[Any, ...]] = {}
+_MHA_INDEX_CACHE_LIMIT = 2
+
+
+def _masked_mha_index_metadata(
+    q_lens: list[int], total_q: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Per-row request ids and query-tile maps for one Masked MHA step."""
+    key = (tuple(q_lens), total_q, str(device))
+    cached = _MHA_INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(q_lens) == 1:
+        n_q_tiles = (total_q + 127) // 128
+        row_req = torch.zeros((total_q,), dtype=torch.int32, device=device)
+        row_qtile = torch.arange(total_q, dtype=torch.int32, device=device) >> 7
+        req_indices = torch.zeros((n_q_tiles,), dtype=torch.int32, device=device)
+        qo_tile_indices = torch.arange(n_q_tiles, dtype=torch.int32, device=device)
+    else:
+        req_idx_list: list[int] = []
+        qtile_list: list[int] = []
+        row_req_arr = np.empty(total_q, dtype=np.int32)
+        row_qtile_arr = np.empty(total_q, dtype=np.int32)
+        tile_base = 0
+        row_base = 0
+        for b, ql in enumerate(q_lens):
+            nt = (ql + 127) // 128
+            req_idx_list.extend([b] * nt)
+            qtile_list.extend(range(nt))
+            row_req_arr[row_base : row_base + ql] = b
+            row_qtile_arr[row_base : row_base + ql] = tile_base + (
+                np.arange(ql, dtype=np.int32) >> 7
+            )
+            tile_base += nt
+            row_base += ql
+        n_q_tiles = tile_base
+        row_req = torch.from_numpy(row_req_arr).to(device=device, non_blocking=True)
+        row_qtile = torch.from_numpy(row_qtile_arr).to(device=device, non_blocking=True)
+        req_indices = torch.tensor(req_idx_list, dtype=torch.int32, device=device)
+        qo_tile_indices = torch.tensor(qtile_list, dtype=torch.int32, device=device)
+    if len(_MHA_INDEX_CACHE) >= _MHA_INDEX_CACHE_LIMIT:
+        del _MHA_INDEX_CACHE[next(iter(_MHA_INDEX_CACHE))]
+    value = (row_req, row_qtile, req_indices, qo_tile_indices, n_q_tiles)
+    _MHA_INDEX_CACHE[key] = value
+    return value
 
 
 def run_sage21_masked_mha_ctk64(
@@ -811,37 +899,14 @@ def run_sage21_masked_mha_ctk64(
     num_words = max_k_tiles * 2
 
     if len(q_lens) == 1:
-        n_q_tiles = (total_q + 127) // 128
-        row_req = torch.zeros((total_q,), dtype=torch.int32, device=device)
-        row_qtile = torch.arange(total_q, dtype=torch.int32, device=device) >> 7
-        req_indices = torch.zeros((n_q_tiles,), dtype=torch.int32, device=device)
-        qo_tile_indices = torch.arange(n_q_tiles, dtype=torch.int32, device=device)
         topk_cat = topk_per_req[0]
         if not topk_cat.is_contiguous():
             topk_cat = topk_cat.contiguous()
     else:
-        req_idx_list: list[int] = []
-        qtile_list: list[int] = []
-        row_req_arr = np.empty(total_q, dtype=np.int32)
-        row_qtile_arr = np.empty(total_q, dtype=np.int32)
-        tile_base = 0
-        row_base = 0
-        for b, ql in enumerate(q_lens):
-            nt = (ql + 127) // 128
-            req_idx_list.extend([b] * nt)
-            qtile_list.extend(range(nt))
-            row_req_arr[row_base : row_base + ql] = b
-            row_qtile_arr[row_base : row_base + ql] = tile_base + (
-                np.arange(ql, dtype=np.int32) >> 7
-            )
-            tile_base += nt
-            row_base += ql
-        n_q_tiles = tile_base
-        row_req = torch.from_numpy(row_req_arr).to(device=device, non_blocking=True)
-        row_qtile = torch.from_numpy(row_qtile_arr).to(device=device, non_blocking=True)
-        req_indices = torch.tensor(req_idx_list, dtype=torch.int32, device=device)
-        qo_tile_indices = torch.tensor(qtile_list, dtype=torch.int32, device=device)
         topk_cat = torch.cat(topk_per_req, dim=0).contiguous()
+    row_req, row_qtile, req_indices, qo_tile_indices, n_q_tiles = (
+        _masked_mha_index_metadata(q_lens, total_q, device)
+    )
 
     mask_numel = total_q * num_words
     bmap_numel = n_q_tiles * max_k_tiles
