@@ -3,6 +3,7 @@
 """Shared MHA implementation and metadata builder for sparse MLA backends."""
 
 import math
+import os
 from dataclasses import dataclass
 from shutil import which
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
@@ -105,6 +106,20 @@ def _is_masked_mha_available(
     kv_cache_dtype: str,
 ) -> bool:
     """Check if masked MHA can ever fire for this model configuration."""
+    if (
+        os.environ.get("KERNVANE_SAGE21_MASKED_MHA", "0") == "1"
+        and current_platform.is_maca()
+        and (
+            num_heads_total,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+            v_head_dim,
+        )
+        == (64, 512, 256, 0, 256)
+        and not is_quantized_kv_cache(kv_cache_dtype)
+    ):
+        return True
     if not current_platform.is_device_capability_family(100):
         return False
     model_dims = (
@@ -968,6 +983,11 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         mask is too large, signalling the caller to fall back to per-chunk
         index remapping.
         """
+        if (
+            os.environ.get("KERNVANE_SAGE21_MASKED_MHA", "0") == "1"
+            and current_platform.is_maca()
+        ):
+            return None
         batch_size, padded_q_len, num_words_padded = _topk_mask_shape(
             len(q_lens),
             max_query_len,
@@ -1007,6 +1027,29 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         key_starts: torch.Tensor | None = None,
         topk_mask_workspace: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if (
+            os.environ.get("KERNVANE_SAGE21_MASKED_MHA", "0") == "1"
+            and current_platform.is_maca()
+        ):
+            from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+                run_sage21_masked_mha_ctk64,
+            )
+
+            return run_sage21_masked_mha_ctk64(
+                q=q,
+                k=k,
+                v=v,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                topk_per_req=topk_per_req,
+                q_lens=q_lens,
+                sm_scale=self.scale,
+                causal=causal,
+                return_softmax_lse=return_softmax_lse,
+                topk_mask_workspace=topk_mask_workspace,
+            )
         from vllm.model_executor.layers.attention.sparse_mla_mask import (
             dense_mask_mod,
             offset_dense_mask_mod,

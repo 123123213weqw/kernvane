@@ -11,6 +11,8 @@
 # ruff: noqa: E501
 
 
+import os
+
 import torch
 
 from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
@@ -427,6 +429,30 @@ def chunk_kda_scaled_dot_kkt_fwd(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
+    if (
+        os.environ.get("KERNVANE_SAGE21_FAST_KDA_KKT", "0") == "1"
+        and BT == 64
+        and K == 128
+        and T >= 64
+        and gk is not None
+        and beta is not None
+    ):
+        from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+            fused_kda_kkt_maca,
+        )
+
+        return fused_kda_kkt_maca(
+            q=q,
+            k=k,
+            gk=gk,
+            beta=beta,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            NT=NT,
+            chunk_size=BT,
+            output_dtype=output_dtype,
+        )
     BC = min(16, BT)
     NC = cdiv(BT, BC)
     BK = max(next_power_of_2(K), 16)
@@ -931,7 +957,22 @@ def _chunk_kda_fwd_with_cumulative_g(
         chunk_size=chunk_size,
         output_dtype=torch.float32,
     )
-    A = solve_tril(A=A, cu_seqlens=cu_seqlens, output_dtype=k.dtype)
+    if (
+        os.environ.get("KERNVANE_SAGE21_FAST_SOLVE_TRIL", "0") == "1"
+        and A.shape[-1] == 64
+    ):
+        from vllm_metax.models.glm5next.metax.sage21_prefill_kernels import (
+            fast_solve_tril_64,
+        )
+
+        A = fast_solve_tril_64(
+            A=A,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=k.dtype,
+        )
+    else:
+        A = solve_tril(A=A, cu_seqlens=cu_seqlens, output_dtype=k.dtype)
     w, u, _, kg = recompute_w_u_fwd(
         k=k,
         v=v,
