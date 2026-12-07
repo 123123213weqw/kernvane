@@ -20,7 +20,10 @@ paged decode behavior remain unchanged:
 `KERNVANE_SAGE21_MASKED_MHA=1` loads a prebuilt `_sage21_masked_mha_ctk64`
 extension if present next to `sage21_prefill_kernels.py`, and otherwise
 JIT-compiles `vllm_metax/models/glm5next/metax/csrc/sage21_masked_mha_ctk64.cu`
-with `-std=c++17` via `torch.utils.cpp_extension.load`.
+with `-std=c++17` via `torch.utils.cpp_extension.load`. The per-row request ids
+and query-tile maps depend only on the batch's query lengths, so they are
+rebuilt when the batch changes and reused by the sparse-attention layers of the
+same Prefill step; the extension only reads them.
 
 ## Validation
 
