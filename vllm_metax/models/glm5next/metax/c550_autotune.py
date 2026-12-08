@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Reusable build, numerical verification, and block_threads autotuner for
 MetaX C550 (xcore1000 / wave64) native decode fusion kernels.
 
@@ -80,7 +81,11 @@ def autotune_all(
                 diff = (out - ref_fp32).abs().max().item()
                 if diff > 1e-3:
                     raise RuntimeError(f"gate_linear diff={diff} for M={m}, bt={bt}")
-                t_us = _bench_us(lambda bt=bt: ext.fused_gate_linear_fp32(x, w, bt))
+
+                def run_gate(threads: int = bt) -> object:
+                    return ext.fused_gate_linear_fp32(x, w, threads)
+
+                t_us = _bench_us(run_gate)
                 if t_us < best_us:
                     best_bt, best_us = bt, t_us
             key = f"gate_linear:M={m},N={n_exp},K={k_dim}"
@@ -107,9 +112,11 @@ def autotune_all(
                 q_diff = (fq.int() - rq.int()).abs().max().item()
                 if q_diff > 2:
                     raise RuntimeError(f"silu_int8 q_diff={q_diff} for M={m}, bt={bt}")
-                t_us = _bench_us(
-                    lambda bt=bt: ext.fused_silu_mul_clamp_int8_quant(gu, 7.0, bt)
-                )
+
+                def run_silu(threads: int = bt) -> object:
+                    return ext.fused_silu_mul_clamp_int8_quant(gu, 7.0, threads)
+
+                t_us = _bench_us(run_silu)
                 if t_us < best_us:
                     best_bt, best_us = bt, t_us
             key = f"silu_int8:M={m},D={d}"
@@ -139,9 +146,11 @@ def autotune_all(
                     raise RuntimeError(
                         f"rmsnorm_int8 q_diff={q_diff} for M={m}, bt={bt}"
                     )
-                t_us = _bench_us(
-                    lambda bt=bt: ext.fused_rmsnorm_int8_quant(x, w, 1e-6, bt)
-                )
+
+                def run_rmsnorm(threads: int = bt) -> object:
+                    return ext.fused_rmsnorm_int8_quant(x, w, 1e-6, threads)
+
+                t_us = _bench_us(run_rmsnorm)
                 if t_us < best_us:
                     best_bt, best_us = bt, t_us
             key = f"rmsnorm_int8:M={m},H={h}"

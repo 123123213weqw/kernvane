@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """CPU-safe unit tests for C550 native decode fusion ops and autotune config."""
 
 from __future__ import annotations
