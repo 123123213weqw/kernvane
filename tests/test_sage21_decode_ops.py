@@ -12,8 +12,8 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CSRC_DIR = REPO_ROOT / "vllm_metax/models/glm5next/metax/csrc"
-_MOD_PATH = REPO_ROOT / "vllm_metax/models/glm5next/metax/sage21_decode_ops.py"
-_SPEC = importlib.util.spec_from_file_location("sage21_decode_ops", _MOD_PATH)
+_MOD_PATH = REPO_ROOT / "vllm_metax/ops/c550_decode_ops.py"
+_SPEC = importlib.util.spec_from_file_location("c550_decode_ops", _MOD_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 dop = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(dop)
@@ -27,14 +27,15 @@ _DCP_SPEC.loader.exec_module(kpool_dcp)
 _INT8_KV_PATH = REPO_ROOT / "vllm_metax/v1/attention/ops/mla_kv_int8_656.py"
 
 
-def test_default_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("KERNVANE_SAGE21_FAST_DECODE_OPS", raising=False)
-    assert dop.is_fast_decode_ops_enabled() is False
+def test_default_enabled_and_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("KERNVANE_C550_FAST_DECODE_OPS", raising=False)
+    assert dop.is_c550_fast_decode_ops_enabled() is True
 
+    monkeypatch.setenv("KERNVANE_C550_FAST_DECODE_OPS", "0")
+    assert dop.is_c550_fast_decode_ops_enabled() is False
 
-def test_opt_in_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("KERNVANE_SAGE21_FAST_DECODE_OPS", "1")
-    assert dop.is_fast_decode_ops_enabled() is True
+    monkeypatch.setenv("KERNVANE_C550_FAST_DECODE_OPS", "1")
+    assert dop.is_c550_fast_decode_ops_enabled() is True
 
 
 def test_autotune_config_lookup(
@@ -67,6 +68,19 @@ def test_csrc_primitives_and_kernels_present() -> None:
     assert "fused_gate_linear_fp32" in cu
     assert "fused_silu_mul_clamp_int8_quant" in cu
     assert "fused_rmsnorm_int8_quant" in cu
+    assert "rmsnorm_bf16" in cu
+    assert "fused_add_rmsnorm_bf16" in cu
+    assert "silu_and_mul_bf16" in cu
+    assert "store_bf16x8" in prim
+
+    ln_src = (
+        REPO_ROOT / "vllm_metax/registry/custom_ops/layernorm.py"
+    ).read_text(encoding="utf-8")
+    act_src = (
+        REPO_ROOT / "vllm_metax/registry/custom_ops/activation.py"
+    ).read_text(encoding="utf-8")
+    assert "try_rmsnorm_bf16" in ln_src
+    assert "try_silu_and_mul_bf16" in act_src
 
 
 def test_kpool_dcp_default_disabled_and_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
