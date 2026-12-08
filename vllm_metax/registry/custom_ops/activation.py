@@ -14,6 +14,7 @@ from vllm.model_executor.layers.activation import (
     SituAndMul,
     ReLUSquaredActivation,
 )
+from vllm_metax.ops.c550_decode_ops import try_silu_and_mul_bf16
 
 
 @ReLUSquaredActivation.register_oot
@@ -36,8 +37,11 @@ class MacaFatreluAndMul(FatreluAndMul):
 
 @SiluAndMul.register_oot
 class MacaSiluAndMul(SiluAndMul):
-    def forward_oot(self, *args, **kwargs):
-        return self.forward_cuda(*args, **kwargs)
+    def forward_oot(self, x):
+        out = try_silu_and_mul_bf16(x)
+        if out is not None:
+            return out
+        return self.forward_cuda(x)
 
 
 @SiluAndMulWithClamp.register_oot
