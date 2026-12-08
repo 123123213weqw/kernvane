@@ -1,13 +1,10 @@
 name: "test"
 
+# Template kept for when a MACA runner exists here. It targets the branch name
+# and self-hosted runner set of the upstream projects, neither of which this
+# repository uses, so it is dispatch-only rather than dead on every push.
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - "master"
-  pull_request:
-    branches:
-      - "master"
 
 defaults:
   run:
