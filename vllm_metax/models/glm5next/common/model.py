@@ -213,9 +213,68 @@ class Glm5NextMLP(nn.Module):
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
+        from vllm_metax.models.glm5next.metax import sage21_decode_ops as dop
+
+        if (
+            dop.is_fast_decode_ops_enabled()
+            and self.swiglu_limit is not None
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.ndim == 2
+            and (gate_up.shape[1] // 2) <= 4096
+        ):
+            can_fuse = getattr(self, "_sage21_can_fuse_silu_int8", None)
+            if can_fuse is None:
+                scheme = getattr(self.down_proj, "scheme", None)
+                kernel = getattr(scheme, "kernel", None)
+                can_fuse = (
+                    isinstance(self.act_fn, SiluAndMulWithClamp)
+                    and self.act_fn.alpha == 1.0
+                    and self.act_fn.beta == 0.0
+                    and self.down_proj.bias is None
+                    and kernel is not None
+                    and hasattr(kernel, "can_use_prequantized_symmetric_dynamic")
+                    and kernel.can_use_prequantized_symmetric_dynamic(self.down_proj)
+                )
+                self._sage21_can_fuse_silu_int8 = can_fuse
+            if can_fuse:
+                res = dop.fused_silu_mul_clamp_int8_quant(
+                    gate_up, self.act_fn.swiglu_limit
+                )
+                if res is not None:
+                    q_act, s_act = res
+                    out = self.down_proj.scheme.kernel.apply_prequantized_weights(
+                        self.down_proj, q_act, s_act, gate_up.dtype, None
+                    )
+                    if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
+                        from vllm.distributed import tensor_model_parallel_all_reduce
+
+                        out = tensor_model_parallel_all_reduce(out)
+                    return out
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
+
+
+class _FastDecodeGateLinear(GateLinear):
+    """GateLinear subclass with opt-in C550 native BF16->FP32 GEMV for M <= 32."""
+
+    def forward(self, x: torch.Tensor):
+        from vllm_metax.models.glm5next.metax import sage21_decode_ops as dop
+
+        if (
+            dop.is_fast_decode_ops_enabled()
+            and self._router_gemm_no_bias
+            and self.weight.dtype == torch.bfloat16
+            and self.out_dtype == torch.float32
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and 1 <= x.shape[0] <= 32
+            and (x.shape[1] & 7) == 0
+        ):
+            out = dop.fused_gate_linear_fp32(x, self.weight)
+            if out is not None:
+                return self._return(out)
+        return super().forward(x)
 
 
 class Glm5NextMoE(nn.Module):
@@ -248,7 +307,7 @@ class Glm5NextMoE(nn.Module):
             )
 
         self.router_dtype = _get_moe_router_dtype(config)
-        self.gate = GateLinear(
+        self.gate = _FastDecodeGateLinear(
             config.hidden_size,
             config.n_routed_experts,
             out_dtype=self.router_dtype,
