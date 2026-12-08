@@ -1,13 +1,11 @@
 name: "e2e daily test"
 
+# Kept as a template: it targets the upstream self-hosted runner set and
+# upstream branch/version pairs, neither of which exists here. Run it by hand
+# after pointing `matrix.os` at a runner that has a MACA device; until then a
+# schedule would only queue jobs that can never start.
 on:
     workflow_dispatch:
-    push:
-        tags:
-            - "v*"
-    schedule:
-        # Runs every 6 hours
-        -   cron: "0 */6 * * *"
 
 defaults:
     run:
