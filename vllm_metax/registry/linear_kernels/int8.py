@@ -65,6 +65,23 @@ class MctlassScaledMMLinearKernel(CutlassInt8ScaledMMLinearKernel):
             x_q, w_q, scale_a=x_s, scale_b=w_s, out_dtype=x.dtype, bias=bias
         )
 
+    def can_use_prequantized_symmetric_dynamic(self, layer: torch.nn.Module) -> bool:
+        _, _, i_s, i_zp, azp_adj = self._get_layer_params(layer)
+        return i_s is None and i_zp is None and azp_adj is None
+
+    def apply_prequantized_weights(
+        self,
+        layer: torch.nn.Module,
+        x_q: torch.Tensor,
+        x_s: torch.Tensor,
+        out_dtype: torch.dtype,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        w_q, w_s, _, _, _ = self._get_layer_params(layer)
+        return mctlass_ops.cutlass_scaled_mm(
+            x_q, w_q, scale_a=x_s, scale_b=w_s, out_dtype=out_dtype, bias=bias
+        )
+
 
 register_linear_kernel(
     kernel_class=MctlassScaledMMLinearKernel,
