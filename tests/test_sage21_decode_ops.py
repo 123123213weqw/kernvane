@@ -83,6 +83,36 @@ def test_csrc_primitives_and_kernels_present() -> None:
     assert "try_silu_and_mul_bf16" in act_src
 
 
+def test_mtp_zero_init_bugfix_persisted() -> None:
+    mtp_src = (
+        REPO_ROOT / "vllm_metax/models/glm5next/common/mtp.py"
+    ).read_text(encoding="utf-8")
+    assert "topk_indices_buffer = torch.zeros(" in mtp_src
+
+    patch_init = (
+        REPO_ROOT / "vllm_metax/patch/bugfix/__init__.py"
+    ).read_text(encoding="utf-8")
+    assert "from . import mtp_speculator_zero_init" in patch_init
+
+    import torch
+
+    patch_path = REPO_ROOT / "vllm_metax/patch/bugfix/mtp_speculator_zero_init.py"
+    spec = importlib.util.spec_from_file_location("mtp_spec_patch", patch_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class _DummySpec:
+        def __init__(self) -> None:
+            self.hidden_states = torch.ones(4, 8)
+            self.draft_tokens = torch.ones(4, 2, dtype=torch.int32)
+
+    s = _DummySpec()
+    mod._zero_speculator_buffers(s)
+    assert s.hidden_states.abs().sum().item() == 0.0
+    assert s.draft_tokens.abs().sum().item() == 0
+
+
 def test_kpool_dcp_default_disabled_and_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("KERNVANE_SAGE21_KPOOL_DCP", raising=False)
     assert kpool_dcp.is_kpool_dcp_enabled() is False
