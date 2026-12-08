@@ -18,6 +18,12 @@ assert _SPEC is not None and _SPEC.loader is not None
 dop = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(dop)
 
+_DCP_PATH = REPO_ROOT / "vllm_metax/models/glm5next/metax/ops/kpool_dcp.py"
+_DCP_SPEC = importlib.util.spec_from_file_location("kpool_dcp", _DCP_PATH)
+assert _DCP_SPEC is not None and _DCP_SPEC.loader is not None
+kpool_dcp = importlib.util.module_from_spec(_DCP_SPEC)
+_DCP_SPEC.loader.exec_module(kpool_dcp)
+
 
 def test_default_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("KERNVANE_SAGE21_FAST_DECODE_OPS", raising=False)
@@ -59,3 +65,89 @@ def test_csrc_primitives_and_kernels_present() -> None:
     assert "fused_gate_linear_fp32" in cu
     assert "fused_silu_mul_clamp_int8_quant" in cu
     assert "fused_rmsnorm_int8_quant" in cu
+
+
+def test_kpool_dcp_default_disabled_and_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("KERNVANE_SAGE21_KPOOL_DCP", raising=False)
+    assert kpool_dcp.is_kpool_dcp_enabled() is False
+
+    monkeypatch.setenv("KERNVANE_SAGE21_KPOOL_DCP", "1")
+    assert kpool_dcp.is_kpool_dcp_enabled() is True
+
+
+def test_merge_dcp_topk_global_pytorch_exact_parity() -> None:
+    import torch
+
+    torch.manual_seed(42)
+    dcp_world_size = 4
+    cp_interleave = 16
+    rows = 3
+    global_len = 256
+    topk = 12
+
+    global_logits = torch.randn(rows, global_len, dtype=torch.float32)
+    # Row 2 has only 7 valid global pools (< topk) to test -1 padding.
+    global_logits[2, 7:] = float("-inf")
+
+    expected_sets = []
+    for r in range(rows):
+        vals, idx = torch.topk(global_logits[r], topk, largest=True)
+        valid_ids = [int(i) for v, i in zip(vals, idx) if torch.isfinite(v)]
+        expected_sets.append(set(valid_ids))
+
+    # Shard global_logits across 4 DCP ranks with cp_interleave=16.
+    local_logits_per_rank = []
+    local_topk_per_rank = []
+    for rank in range(dcp_world_size):
+        cols = [
+            g
+            for g in range(global_len)
+            if ((g // cp_interleave) % dcp_world_size) == rank
+        ]
+        loc = global_logits[:, cols].contiguous()
+        local_logits_per_rank.append(loc)
+        vals, idx = torch.topk(loc, topk, dim=-1, largest=True)
+        loc_idx = torch.where(
+            torch.isfinite(vals), idx.to(torch.int32), torch.full_like(idx, -1, dtype=torch.int32)
+        )
+        local_topk_per_rank.append(loc_idx)
+
+    # First pass collects packed candidates from all ranks to simulate all_gather.
+    packed_all = []
+    for rank in range(dcp_world_size):
+        holder = []
+
+        def _capture(tensor: torch.Tensor, dim: int = 1) -> torch.Tensor:
+            holder.append(tensor.clone())
+            return tensor.repeat(1, dcp_world_size, 1)
+
+        kpool_dcp.merge_dcp_topk_global_pytorch(
+            local_logits_per_rank[rank],
+            local_topk_per_rank[rank].clone(),
+            topk,
+            rank,
+            dcp_world_size,
+            cp_interleave,
+            all_gather_fn=_capture,
+        )
+        packed_all.append(holder[0])
+
+    gathered_ref = torch.cat(packed_all, dim=1)
+
+    for rank in range(dcp_world_size):
+        out = local_topk_per_rank[rank].clone()
+        kpool_dcp.merge_dcp_topk_global_pytorch(
+            local_logits_per_rank[rank],
+            out,
+            topk,
+            rank,
+            dcp_world_size,
+            cp_interleave,
+            all_gather_fn=lambda _t, dim=1: gathered_ref,
+        )
+        for r in range(rows):
+            got = [int(x) for x in out[r].tolist() if x >= 0]
+            assert len(got) == len(expected_sets[r])
+            assert set(got) == expected_sets[r]
+            if r == 2:
+                assert (out[r] == -1).sum().item() == topk - 7

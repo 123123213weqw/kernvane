@@ -29,6 +29,10 @@ from vllm_metax.models.glm5next.common.sparse_indexer import (
     kv_cache_as_quant_view,
 )
 from vllm_metax.models.glm5next.metax.ops import kpool_compress as kpool_ops
+from vllm_metax.models.glm5next.metax.ops.kpool_dcp import (
+    is_kpool_dcp_enabled,
+    merge_dcp_topk_global_pytorch,
+)
 from vllm.platforms import current_platform
 from vllm_metax.utils.deep_gemm import has_deep_gemm
 from vllm.utils.import_utils import has_cutedsl
@@ -60,6 +64,39 @@ if current_platform.is_cuda_alike():
 import vllm_metax._custom_ops as mx_ops
 
 logger = init_logger(__name__)
+
+
+def _merge_dcp_topk_global_kpool(
+    logits: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_tokens: int,
+    dcp_rank: int,
+    dcp_world_size: int,
+    cp_interleave: int,
+    row_starts: torch.Tensor | None = None,
+) -> None:
+    if dcp_world_size <= 1:
+        return
+    if is_kpool_dcp_enabled() and not has_cutedsl():
+        merge_dcp_topk_global_pytorch(
+            logits,
+            topk_indices,
+            topk_tokens,
+            dcp_rank,
+            dcp_world_size,
+            cp_interleave,
+            row_starts=row_starts,
+        )
+        return
+    _merge_dcp_topk_global(
+        logits,
+        topk_indices,
+        topk_tokens,
+        dcp_rank,
+        dcp_world_size,
+        cp_interleave,
+        row_starts=row_starts,
+    )
 
 
 # kpool write helper: form pools from the current token batch and compress them
@@ -305,7 +342,11 @@ def sparse_attn_indexer_kpool(
             )
 
     paged_decode = None
-    if paged_decode_mla_layer is not None and positions is not None:
+    if (
+        paged_decode_mla_layer is not None
+        and positions is not None
+        and dcp_world_size == 1
+    ):
         from vllm_metax.v1.attention.backends.mla.flashmla_sparse import (
             FlashMLASparseImpl,
         )
@@ -461,7 +502,7 @@ def sparse_attn_indexer_kpool(
                     select_k,
                 )
             # Local pool ids -> request-relative global pool ids.
-            _merge_dcp_topk_global(
+            _merge_dcp_topk_global_kpool(
                 logits,
                 topk_dst,
                 select_k,
@@ -684,6 +725,11 @@ def sparse_attn_indexer_kpool(
             else padded_q_quant_decode_tokens
         )
 
+        decode_max_pool_len = (
+            min(max_pool_len, decode_metadata.block_table.shape[1] * 64)
+            if dcp_world_size > 1
+            else max_pool_len
+        )
         logits = _paged_mqa_logits_by_dtype(
             # --------------------------------------
             # Note(Metax): fp8_paged_mqa_logits only support fp8
@@ -693,7 +739,7 @@ def sparse_attn_indexer_kpool(
             seq_lens,
             decode_metadata.block_table,
             decode_metadata.schedule_metadata,
-            max_model_len=max_pool_len,
+            max_model_len=decode_max_pool_len,
             clean_logits=False,
         )
         num_rows = logits.shape[0]
@@ -720,7 +766,7 @@ def sparse_attn_indexer_kpool(
             select_k,
             attn_metadata_narrowed.max_seq_len,
         )
-        _merge_dcp_topk_global(
+        _merge_dcp_topk_global_kpool(
             logits,
             topk_dst,
             select_k,
@@ -985,9 +1031,12 @@ class MacaSparseAttnIndexerKpool(SparseAttnIndexerKpool):
         self.dcp_world_size = 1
         self.dcp_rank = 0
         if _parallel is not None and _parallel.decode_context_parallel_size > 1:
-            raise NotImplementedError(
-                "SparseAttnIndexerKpool does not support DCP since we don't support CuteDSL yet."
-            )
+            if not is_kpool_dcp_enabled():
+                raise NotImplementedError(
+                    "SparseAttnIndexerKpool does not support DCP since we don't "
+                    "support CuteDSL yet. Set KERNVANE_SAGE21_KPOOL_DCP=1 to "
+                    "enable the opt-in MetaX PyTorch/MCCL DCP fallback."
+                )
             if _parallel.prefill_context_parallel_size > 1:
                 raise NotImplementedError(
                     "SparseAttnIndexerKpool does not support PCP+DCP."
