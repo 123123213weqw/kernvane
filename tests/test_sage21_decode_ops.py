@@ -24,6 +24,8 @@ assert _DCP_SPEC is not None and _DCP_SPEC.loader is not None
 kpool_dcp = importlib.util.module_from_spec(_DCP_SPEC)
 _DCP_SPEC.loader.exec_module(kpool_dcp)
 
+_INT8_KV_PATH = REPO_ROOT / "vllm_metax/v1/attention/ops/mla_kv_int8_656.py"
+
 
 def test_default_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("KERNVANE_SAGE21_FAST_DECODE_OPS", raising=False)
@@ -151,3 +153,20 @@ def test_merge_dcp_topk_global_pytorch_exact_parity() -> None:
             assert set(got) == expected_sets[r]
             if r == 2:
                 assert (out[r] == -1).sum().item() == topk - 7
+
+
+def test_int8_kv_656_source_and_opt_in_contract() -> None:
+    src = _INT8_KV_PATH.read_text(encoding="utf-8")
+    assert '_INT8_KV_656_ENV = "KERNVANE_SAGE21_INT8_KV_656"' in src
+    assert "def is_int8_kv_656_enabled()" in src
+    assert "def concat_and_cache_mla_int8_656(" in src
+    assert "def cp_gather_and_upconvert_int8_656_kv_cache(" in src
+    assert "HAS_ROPE: tl.constexpr" in src
+
+    sparse = (
+        REPO_ROOT / "vllm_metax/v1/attention/backends/mla/flashmla_sparse.py"
+    ).read_text(encoding="utf-8")
+    assert "is_int8_kv_656_enabled" in sparse
+    assert "concat_and_cache_mla_int8_656" in sparse
+    assert "cp_gather_and_upconvert_int8_656_kv_cache" in sparse
+    assert "floor_rows = (num_rows // 64) * 64" in sparse

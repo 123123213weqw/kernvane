@@ -60,6 +60,11 @@ from vllm_metax.v1.attention.ops.flashmla import (
     flash_mla_with_kvcache,
     get_mla_metadata,
 )
+from vllm_metax.v1.attention.ops.mla_kv_int8_656 import (
+    concat_and_cache_mla_int8_656,
+    cp_gather_and_upconvert_int8_656_kv_cache,
+    is_int8_kv_656_enabled,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
@@ -147,7 +152,21 @@ def _fp8_kv_pages(
     if block_size == 64:
         return kv_cache, None
     rows, block_stride_rows = flat_kv_row_view(kv_cache, block_size)
-    return rows.view(-1, 64, rows.shape[-1]), block_stride_rows
+    num_rows, row_bytes = rows.shape
+    rem = num_rows % 64
+    if rem == 0:
+        return rows.view(-1, 64, row_bytes), block_stride_rows
+    aligned_rows = num_rows + (64 - rem)
+    byte_end = (
+        kv_cache.storage_offset() * kv_cache.element_size() + aligned_rows * row_bytes
+    )
+    if byte_end <= kv_cache.untyped_storage().nbytes():
+        padded = kv_cache.as_strided((aligned_rows, row_bytes), (row_bytes, 1))
+        return padded.view(-1, 64, row_bytes), block_stride_rows
+    # Zero-copy floor view: flash_mla_with_kvcache indexes flat rows via
+    # `data_ptr + idx * 656` (all valid `idx < num_rows` stay in bounds).
+    floor_rows = (num_rows // 64) * 64
+    return rows[:floor_rows].view(-1, 64, row_bytes), block_stride_rows
 
 
 @register_backend(AttentionBackendEnum.FLASHMLA_SPARSE)
@@ -1893,13 +1912,22 @@ class FlashMLASparseImpl(
                     assert prefill_ready is not None
                     current_stream().wait_event(prefill_ready)
                 elif self.kv_cache_dtype == "fp8_ds_mla":
-                    ops.cp_gather_and_upconvert_fp8_kv_cache(
-                        kv_c_and_k_pe_cache,
-                        chunk_workspace,
-                        chunk.block_table,
-                        chunk.workspace_starts,
-                        len(chunk.block_table),
-                    )
+                    if is_int8_kv_656_enabled():
+                        cp_gather_and_upconvert_int8_656_kv_cache(
+                            kv_c_and_k_pe_cache,
+                            chunk_workspace,
+                            chunk.block_table,
+                            chunk.workspace_starts,
+                            len(chunk.block_table),
+                        )
+                    else:
+                        ops.cp_gather_and_upconvert_fp8_kv_cache(
+                            kv_c_and_k_pe_cache,
+                            chunk_workspace,
+                            chunk.block_table,
+                            chunk.workspace_starts,
+                            len(chunk.block_table),
+                        )
                 else:
                     ops.cp_gather_and_upconvert_nvfp4_kv_cache(
                         kv_c_and_k_pe_cache.view(torch.uint8),
@@ -2054,9 +2082,14 @@ class FlashMLASparseImpl(
             q_padded[:, :, :actual_num_heads, :] = q
             q = q_padded
 
+        k_cache_view = (
+            kv_c_and_k_pe_cache.view(torch.int8)
+            if is_int8_kv_656_enabled()
+            else kv_c_and_k_pe_cache.view(torch.uint8)
+        )
         out, lse = flash_mla_with_kvcache(
             q=q,
-            k_cache=kv_c_and_k_pe_cache.view(torch.uint8).unsqueeze(-2),
+            k_cache=k_cache_view.unsqueeze(-2),
             block_table=kernel_metadata.dummy_block_table,
             head_dim_v=512,
             cache_seqlens=kernel_metadata.cache_lens,
@@ -2194,6 +2227,29 @@ class FlashMLASparseImpl(
         attn_out = attn_out[:, :, :actual_num_heads, :]
         lse = lse[:, :actual_num_heads, :]
         return attn_out, lse
+
+    def do_kv_cache_update(
+        self,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        kv_cache_dtype: str,
+        k_scale: torch.Tensor,
+        skip_scale: bool = False,
+    ) -> None:
+        if kv_cache_dtype == "fp8_ds_mla" and is_int8_kv_656_enabled():
+            concat_and_cache_mla_int8_656(kv_c_normed, k_pe, kv_cache, slot_mapping)
+            return
+        super().do_kv_cache_update(
+            kv_c_normed,
+            k_pe,
+            kv_cache,
+            slot_mapping,
+            kv_cache_dtype,
+            k_scale,
+            skip_scale=skip_scale,
+        )
 
     def forward_mqa(
         self,
