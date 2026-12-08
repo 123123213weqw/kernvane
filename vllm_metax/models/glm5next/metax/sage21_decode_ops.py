@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Opt-in native MetaX C550 Decode fusion ops for GLM-5 Next.
 
 Enabled only when ``KERNVANE_SAGE21_FAST_DECODE_OPS=1`` is set.
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -50,9 +52,7 @@ def get_decode_ops_ext() -> Any | None:
         return _EXT
     _EXT_TRIED = True
     try:
-        from vllm_metax.models.glm5next.metax import _sage21_decode_ops
-
-        _EXT = _sage21_decode_ops
+        _EXT = import_module("vllm_metax.models.glm5next.metax._sage21_decode_ops")
     except ImportError:
         _EXT = None
     return _EXT
