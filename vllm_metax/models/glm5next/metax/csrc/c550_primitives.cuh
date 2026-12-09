@@ -71,6 +71,16 @@ __device__ __forceinline__ void load_bf16x8(const uint4* ptr, float out[8]) {
   }
 }
 
+__device__ __forceinline__ void store_bf16x8(uint4* dst, const float vals[8]) {
+  uint4 v;
+  __maca_bfloat16* b = reinterpret_cast<__maca_bfloat16*>(&v);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    b[j] = __float2bfloat16(vals[j]);
+  }
+  *dst = v;
+}
+
 __device__ __forceinline__ void store_int8x8(int8_t* dst, const float vals[8],
                                              float inv_scale) {
   int8_t tmp[8];
