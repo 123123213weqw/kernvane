@@ -54,3 +54,6 @@ The comparison includes 18 runs with the same input and output token
 hashes for all three cases; the live deployment also matched all three
 reference outputs. These are archived startup checks, not a controlled
 A/B or evidence of the best configuration on mixed traffic.
+
+For host-memory prefix retention with long contexts, see the
+[Mooncake Store profile](glm5next-mooncake-prefix-store.md).
