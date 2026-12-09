@@ -139,6 +139,153 @@ __global__ void fused_rmsnorm_int8_quant_kernel(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Generic C550 Wave64 RMSNorm (BF16 -> BF16) for all models (H <= 8192)
+// ---------------------------------------------------------------------------
+template <int BLOCK_THREADS>
+__global__ void rmsnorm_bf16_kernel(const __maca_bfloat16* __restrict__ x,
+                                    const __maca_bfloat16* __restrict__ weight,
+                                    __maca_bfloat16* __restrict__ out, int H,
+                                    float eps) {
+  constexpr int N_WARPS = BLOCK_THREADS / WARP_SIZE;
+  constexpr int MAX_VECS = (8192 / 8) / BLOCK_THREADS;
+  constexpr int MAX_ELEMS = MAX_VECS * 8;
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 6;
+  const int lane_id = tid & 63;
+
+  const int H8 = H >> 3;
+  const uint4* x_row = reinterpret_cast<const uint4*>(x + (size_t)m * H);
+  const uint4* w_ptr = reinterpret_cast<const uint4*>(weight);
+  uint4* o_row = reinterpret_cast<uint4*>(out + (size_t)m * H);
+
+  float x_reg[MAX_ELEMS];
+  float w_reg[MAX_ELEMS];
+  float sum_sq = 0.0f;
+  int n_vec = 0;
+
+  for (int h8 = tid; h8 < H8; h8 += BLOCK_THREADS) {
+    float xf[8];
+    float wf[8];
+    load_bf16x8(x_row + h8, xf);
+    load_bf16x8(w_ptr + h8, wf);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      x_reg[n_vec * 8 + j] = xf[j];
+      w_reg[n_vec * 8 + j] = wf[j];
+      sum_sq = fmaf(xf[j], xf[j], sum_sq);
+    }
+    n_vec++;
+  }
+
+  __shared__ float smem[N_WARPS];
+  float total_sq = block_reduce_sum<N_WARPS>(sum_sq, smem, warp_id, lane_id);
+  float inv_rms = rsqrtf(total_sq / static_cast<float>(H) + eps);
+
+  int v_idx = 0;
+  for (int h8 = tid; h8 < H8; h8 += BLOCK_THREADS) {
+    float y[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      y[j] = x_reg[v_idx * 8 + j] * inv_rms * w_reg[v_idx * 8 + j];
+    }
+    store_bf16x8(o_row + h8, y);
+    v_idx++;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Generic C550 Wave64 Fused Add + RMSNorm (in-place residual & x, H <= 8192)
+// ---------------------------------------------------------------------------
+template <int BLOCK_THREADS>
+__global__ void fused_add_rmsnorm_bf16_kernel(
+    __maca_bfloat16* __restrict__ x, __maca_bfloat16* __restrict__ residual,
+    const __maca_bfloat16* __restrict__ weight, int H, float eps) {
+  constexpr int N_WARPS = BLOCK_THREADS / WARP_SIZE;
+  constexpr int MAX_VECS = (8192 / 8) / BLOCK_THREADS;
+  constexpr int MAX_ELEMS = MAX_VECS * 8;
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 6;
+  const int lane_id = tid & 63;
+
+  const int H8 = H >> 3;
+  uint4* x_row = reinterpret_cast<uint4*>(x + (size_t)m * H);
+  uint4* r_row = reinterpret_cast<uint4*>(residual + (size_t)m * H);
+  const uint4* w_ptr = reinterpret_cast<const uint4*>(weight);
+
+  float h_reg[MAX_ELEMS];
+  float w_reg[MAX_ELEMS];
+  float sum_sq = 0.0f;
+  int n_vec = 0;
+
+  for (int h8 = tid; h8 < H8; h8 += BLOCK_THREADS) {
+    float xf[8];
+    float rf[8];
+    float wf[8];
+    load_bf16x8(x_row + h8, xf);
+    load_bf16x8(r_row + h8, rf);
+    load_bf16x8(w_ptr + h8, wf);
+    float hf[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float h = xf[j] + rf[j];
+      hf[j] = h;
+      h_reg[n_vec * 8 + j] = h;
+      w_reg[n_vec * 8 + j] = wf[j];
+      sum_sq = fmaf(h, h, sum_sq);
+    }
+    store_bf16x8(r_row + h8, hf);
+    n_vec++;
+  }
+
+  __shared__ float smem[N_WARPS];
+  float total_sq = block_reduce_sum<N_WARPS>(sum_sq, smem, warp_id, lane_id);
+  float inv_rms = rsqrtf(total_sq / static_cast<float>(H) + eps);
+
+  int v_idx = 0;
+  for (int h8 = tid; h8 < H8; h8 += BLOCK_THREADS) {
+    float y[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      y[j] = h_reg[v_idx * 8 + j] * inv_rms * w_reg[v_idx * 8 + j];
+    }
+    store_bf16x8(x_row + h8, y);
+    v_idx++;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Generic C550 Wave64 SiluAndMul (BF16 -> BF16) for all SwiGLU models
+// ---------------------------------------------------------------------------
+template <int BLOCK_THREADS>
+__global__ void silu_and_mul_bf16_kernel(
+    const __maca_bfloat16* __restrict__ gate_up,
+    __maca_bfloat16* __restrict__ out, int D) {
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int D8 = D >> 3;
+
+  const uint4* gate_row =
+      reinterpret_cast<const uint4*>(gate_up + (size_t)m * (2 * D));
+  const uint4* up_row = gate_row + D8;
+  uint4* o_row = reinterpret_cast<uint4*>(out + (size_t)m * D);
+
+  for (int d8 = tid; d8 < D8; d8 += BLOCK_THREADS) {
+    float g[8];
+    float u[8];
+    float y[8];
+    load_bf16x8(gate_row + d8, g);
+    load_bf16x8(up_row + d8, u);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      y[j] = (g[j] / (1.0f + expf(-g[j]))) * u[j];
+    }
+    store_bf16x8(o_row + d8, y);
+  }
+}
+
 template <int BLOCK_THREADS>
 void launch_gate_linear(const __maca_bfloat16* xp, const __maca_bfloat16* wp,
                         float* op, int M, int N, int K, cudaStream_t stream) {
@@ -255,6 +402,89 @@ std::tuple<torch::Tensor, torch::Tensor> fused_rmsnorm_int8_quant(
   return {q_out, scale_out};
 }
 
+torch::Tensor rmsnorm_bf16(torch::Tensor x, torch::Tensor weight, double eps,
+                           int block_threads) {
+  TORCH_CHECK(x.is_cuda() && weight.is_cuda() &&
+              x.dtype() == torch::kBFloat16 &&
+              weight.dtype() == torch::kBFloat16);
+  TORCH_CHECK(x.is_contiguous() && weight.is_contiguous());
+  int M = x.size(0);
+  int H = x.size(1);
+  TORCH_CHECK(H <= 8192 && (H % 8 == 0), "H <= 8192 and H % 8 == 0 required");
+
+  auto out = torch::empty_like(x);
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+
+  const auto* xp = reinterpret_cast<const __maca_bfloat16*>(x.data_ptr());
+  const auto* wp = reinterpret_cast<const __maca_bfloat16*>(weight.data_ptr());
+  auto* op = reinterpret_cast<__maca_bfloat16*>(out.data_ptr());
+  float eps_f = static_cast<float>(eps);
+
+  if (block_threads == 128) {
+    rmsnorm_bf16_kernel<128><<<M, 128, 0, stream>>>(xp, wp, op, H, eps_f);
+  } else if (block_threads == 512) {
+    rmsnorm_bf16_kernel<512><<<M, 512, 0, stream>>>(xp, wp, op, H, eps_f);
+  } else {
+    rmsnorm_bf16_kernel<256><<<M, 256, 0, stream>>>(xp, wp, op, H, eps_f);
+  }
+  return out;
+}
+
+void fused_add_rmsnorm_bf16(torch::Tensor x, torch::Tensor residual,
+                            torch::Tensor weight, double eps,
+                            int block_threads) {
+  TORCH_CHECK(x.is_cuda() && residual.is_cuda() && weight.is_cuda() &&
+              x.dtype() == torch::kBFloat16 &&
+              residual.dtype() == torch::kBFloat16 &&
+              weight.dtype() == torch::kBFloat16);
+  TORCH_CHECK(x.is_contiguous() && residual.is_contiguous() &&
+              weight.is_contiguous());
+  int M = x.size(0);
+  int H = x.size(1);
+  TORCH_CHECK(H <= 8192 && (H % 8 == 0), "H <= 8192 and H % 8 == 0 required");
+
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  auto* xp = reinterpret_cast<__maca_bfloat16*>(x.data_ptr());
+  auto* rp = reinterpret_cast<__maca_bfloat16*>(residual.data_ptr());
+  const auto* wp = reinterpret_cast<const __maca_bfloat16*>(weight.data_ptr());
+  float eps_f = static_cast<float>(eps);
+
+  if (block_threads == 128) {
+    fused_add_rmsnorm_bf16_kernel<128>
+        <<<M, 128, 0, stream>>>(xp, rp, wp, H, eps_f);
+  } else if (block_threads == 512) {
+    fused_add_rmsnorm_bf16_kernel<512>
+        <<<M, 512, 0, stream>>>(xp, rp, wp, H, eps_f);
+  } else {
+    fused_add_rmsnorm_bf16_kernel<256>
+        <<<M, 256, 0, stream>>>(xp, rp, wp, H, eps_f);
+  }
+}
+
+torch::Tensor silu_and_mul_bf16(torch::Tensor gate_up, int block_threads) {
+  TORCH_CHECK(gate_up.is_cuda() && gate_up.dtype() == torch::kBFloat16 &&
+              gate_up.is_contiguous());
+  int M = gate_up.size(0);
+  int D = gate_up.size(1) / 2;
+  TORCH_CHECK(D % 8 == 0, "D % 8 == 0 required");
+
+  auto out = torch::empty({M, D}, gate_up.options());
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+
+  const auto* gup =
+      reinterpret_cast<const __maca_bfloat16*>(gate_up.data_ptr());
+  auto* op = reinterpret_cast<__maca_bfloat16*>(out.data_ptr());
+
+  if (block_threads == 128) {
+    silu_and_mul_bf16_kernel<128><<<M, 128, 0, stream>>>(gup, op, D);
+  } else if (block_threads == 512) {
+    silu_and_mul_bf16_kernel<512><<<M, 512, 0, stream>>>(gup, op, D);
+  } else {
+    silu_and_mul_bf16_kernel<256><<<M, 256, 0, stream>>>(gup, op, D);
+  }
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fused_gate_linear_fp32", &fused_gate_linear_fp32,
         "Fused BF16->FP32 GateLinear GEMV", py::arg("x"), py::arg("weight"),
@@ -265,4 +495,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fused_rmsnorm_int8_quant", &fused_rmsnorm_int8_quant,
         "Fused RMSNorm + Dynamic Symmetric INT8 Quant", py::arg("x"),
         py::arg("weight"), py::arg("eps"), py::arg("block_threads") = 256);
+  m.def("rmsnorm_bf16", &rmsnorm_bf16, "C550 Wave64 RMSNorm (BF16)",
+        py::arg("x"), py::arg("weight"), py::arg("eps"),
+        py::arg("block_threads") = 256);
+  m.def("fused_add_rmsnorm_bf16", &fused_add_rmsnorm_bf16,
+        "C550 Wave64 Fused Add + RMSNorm (BF16, in-place)", py::arg("x"),
+        py::arg("residual"), py::arg("weight"), py::arg("eps"),
+        py::arg("block_threads") = 256);
+  m.def("silu_and_mul_bf16", &silu_and_mul_bf16,
+        "C550 Wave64 SiluAndMul (BF16)", py::arg("gate_up"),
+        py::arg("block_threads") = 256);
 }

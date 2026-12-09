@@ -54,7 +54,7 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
 
-        topk_indices_buffer = torch.empty(
+        topk_indices_buffer = torch.zeros(
             vllm_config.scheduler_config.max_num_batched_tokens,
             get_sparse_topk_buffer_width(config),
             dtype=torch.int32,
