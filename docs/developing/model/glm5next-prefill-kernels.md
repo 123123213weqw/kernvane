@@ -25,6 +25,9 @@ and query-tile maps depend only on the batch's query lengths, so they are
 rebuilt when the batch changes and reused by the sparse-attention layers of the
 same Prefill step; the extension only reads them.
 
+For the 512K scheduler trade-off, see the
+[opt-in Chunked Prefill profiles](glm5next-chunked-prefill-profiles.md).
+
 ## Validation
 
 The [recorded metrics](glm5next-prefill-kernels.json) summarize operator-level

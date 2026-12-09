@@ -1,0 +1,142 @@
+{
+  "scope": "Sage21 W4A8, isolated Prefill TP4, BF16 main MLA KV, Kernvane 0.33; not validated on current main",
+  "changes_default": false,
+  "shared": {
+    "tensor_parallel_size": 4,
+    "max_model_len": 524288,
+    "kv_cache_dtype": "bfloat16",
+    "gpu_memory_utilization": 0.89,
+    "max_num_seqs": 8,
+    "block_size": 64,
+    "prefix_caching": true,
+    "indexer_tp_shard_min_rows": 4096,
+    "speculative_config": {
+      "method": "mtp",
+      "num_speculative_tokens": 2
+    },
+    "env": {
+      "KERNVANE_SAGE21_INT8_KV_656": "0"
+    },
+    "enable_chunked_prefill": true
+  },
+  "profiles": {
+    "capacity": {
+      "max_num_batched_tokens": 8192,
+      "kv_capacity_tokens": 793248,
+      "cold": [
+        {
+          "input_tokens": 8192,
+          "samples": 2,
+          "ttft_s": 1.0012166490778327,
+          "prefill_tok_s": 8336.569469881939
+        },
+        {
+          "input_tokens": 15360,
+          "samples": 2,
+          "ttft_s": 1.817080931738019,
+          "prefill_tok_s": 8572.244073615893
+        },
+        {
+          "input_tokens": 32768,
+          "samples": 2,
+          "ttft_s": 4.141259565018117,
+          "prefill_tok_s": 7986.330632326099
+        },
+        {
+          "input_tokens": 523264,
+          "samples": 1,
+          "ttft_s": 74.50400902144611,
+          "prefill_tok_s": 7067.557265130943
+        }
+      ],
+      "mixed": {
+        "waves": 6,
+        "short_all": {
+          "n": 48,
+          "p50_s": 6.501200553029776,
+          "p95_s": 19.44131208769977
+        },
+        "long_32768": {
+          "n": 4,
+          "p50_s": 5.480191863141954
+        },
+        "long_131072": {
+          "n": 2,
+          "p50_s": 17.76081967074424
+        },
+        "computed_prompt_tok_s": 7957.076356715659,
+        "preemptions": 0.0,
+        "cached_prompt_tokens": 184320.0
+      }
+    },
+    "throughput": {
+      "max_num_batched_tokens": 16384,
+      "kv_capacity_tokens": 556513,
+      "cold": [
+        {
+          "input_tokens": 8192,
+          "samples": 2,
+          "ttft_s": 0.9987910864874721,
+          "prefill_tok_s": 8359.093091374225
+        },
+        {
+          "input_tokens": 15360,
+          "samples": 2,
+          "ttft_s": 1.6617550114169717,
+          "prefill_tok_s": 9371.243269330564
+        },
+        {
+          "input_tokens": 32768,
+          "samples": 2,
+          "ttft_s": 3.891806436702609,
+          "prefill_tok_s": 8502.163734756577
+        },
+        {
+          "input_tokens": 523264,
+          "samples": 1,
+          "ttft_s": 70.62733615376055,
+          "prefill_tok_s": 7455.512748091394
+        }
+      ],
+      "mixed": {
+        "waves": 6,
+        "short_all": {
+          "n": 48,
+          "p50_s": 6.570156351663172,
+          "p95_s": 19.043790156021714
+        },
+        "long_32768": {
+          "n": 4,
+          "p50_s": 6.941825168207288
+        },
+        "long_131072": {
+          "n": 2,
+          "p50_s": 18.677433314733207
+        },
+        "computed_prompt_tok_s": 8508.779382240506,
+        "preemptions": 0.0,
+        "cached_prompt_tokens": 184320.0
+      }
+    }
+  },
+  "rejected": {
+    "max_num_batched_tokens": 32768,
+    "status": "startup KV capacity check failed",
+    "measured": false
+  },
+  "paired_output_hash_matches": {
+    "cold": {
+      "matched": 4,
+      "pairs": 7
+    },
+    "mixed": {
+      "matched": 33,
+      "pairs": 54
+    }
+  },
+  "not_validated": [
+    "P/D KV compatibility",
+    "end-to-end Decode",
+    "Agentic quality"
+  ]
+}
