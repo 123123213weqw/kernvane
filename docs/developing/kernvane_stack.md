@@ -7,7 +7,7 @@ Kernvane commit. The provided service launcher uses the Python frontend;
 it does not require the optional Rust frontend at runtime.
 
 [kernvane.lock.json](../../kernvane.lock.json) records the upstream source
-commits and the expected build runtime. The engine was imported from v0.33.0
+commits and the build runtimes. The engine was imported from v0.33.0
 at `4ba787e`; the backend starts at `e99d9b5`. Their upstream licenses and
 source identities are kept. The root repository hooks exclude `engine/` so
 they do not rewrite the imported source; the engine retains its own checks.
@@ -15,8 +15,8 @@ they do not rewrite the imported source; the engine retains its own checks.
 ## Build on Linux
 
 Prepare a dedicated Linux virtual environment with Python 3.11 or 3.12,
-the exact MetaX Torch build from the lock, the MetaX SDK, `cmake_maca` on
-`PATH`, and the trusted build dependencies in
+the MetaX Torch build of the validated runtime in the lock, the MetaX SDK,
+`cmake_maca` on `PATH`, and the trusted build dependencies in
 [requirements/build.txt](../../requirements/build.txt). The default build uses
 the precompiled provider. Install the matching provider, runtime dependencies,
 and driver separately according to the MetaX environment setup. Do not install the upstream GPU wheel or
@@ -43,6 +43,47 @@ For native backend changes, add `--provider source` to both the build and
 serve commands. This makes the backend build its own source kernels instead
 of using the precompiled provider. The two profiles are versioned separately
 and cannot be accidentally mixed by the launcher.
+
+## Build against a dev runtime
+
+The lock lists exactly one `validated` runtime, which is the default, and any
+number of `dev` runtimes. A `dev` entry records one further MetaX Torch build
+that the sources are known to build against. `python tools/kernvane.py plan`
+shows the selected entry, and `--runtime <id>` selects a `dev` entry for
+`plan` and `build`. A build records its runtime and the SDK version, offload
+arch and job count it used in `build.json`. Measurements from a `dev` build
+are not benchmark evidence. A `dev` build also drops the private-wheel pins
+from the exported copy of `requirements/`, so its wheels carry no metadata for
+wheels that only the image provides. Install them with `--no-deps` into the
+environment they were built in.
+
+Give each runtime its own environment over the image Python, so the private
+wheels of the image are reused instead of resolved:
+
+```sh
+python tools/kernvane.py env --output ../kernvane-env
+../kernvane-env/bin/python tools/kernvane.py deps --provider source
+../kernvane-env/bin/python tools/kernvane.py build --provider source \
+  --runtime metax3.10.2.6-torch2.10 --output ../kernvane-wheels
+```
+
+`env` creates a `venv` with `--system-site-packages` and writes the installed
+private wheels to `kernvane-constraints.txt` inside it. `deps` installs the
+public runtime and build requirements with those wheels pinned and leaves
+`requirements/` untouched. It reports the private wheels the image does not
+provide as validation gaps. The precompiled provider needs the `mcoplib`
+package of the image; `--provider source` builds the backend kernels instead.
+
+The build passes the arch reported by the SDK's `__metaxgpu_arch` to cu-bridge
+through `CUCC_TARGETS`, and an exported `CUCC_TARGETS` takes precedence.
+Without an arch, `mxcc` targets the generic family arch rather than the
+installed device. `--jobs` defaults to `MAX_JOBS` or the cgroup CPU quota and
+never exceeds that quota; the host core count is not used.
+
+`metax3.10.2.6-torch2.10` was exercised on a MetaX C550 (`xcore1002`) with the
+3.10.2.6 SDK and the source provider. Both wheels built, and the UVA ownership
+bridge passed the `get_cuda_view_from_cpu_tensor` cases of
+`tests/kernels/core/test_tensor_views.py`.
 
 ## Smoke test on an allocated C500
 

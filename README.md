@@ -12,23 +12,25 @@ not an official MetaX release and not a fork of the vLLM core repository.
 
 - `engine/` — vLLM `v0.33.0` source, pinned at `4ba787e`
 - `vllm_metax/` — the MetaX backend, based on `v0.33.0-dev` at `e99d9b5`
-- `tools/kernvane.py` — `plan` / `build` / `serve` launcher that exports the
+- `tools/kernvane.py` — `env` / `deps` / `plan` / `build` / `serve` launcher
+  that prepares an environment over the installed image runtime, exports the
   tracked source and builds both wheels from one commit
 - `tests/` — operator parity, dispatch-guard and contract tests
 - `docs/developing/` — build, overlay and per-optimization records
 
-`kernvane.lock.json` records the upstream commits and the expected build
-runtime. The engine keeps its own license and checks; the repository hooks
-exclude `engine/` so they do not rewrite imported source.
+`kernvane.lock.json` records the upstream commits and the build runtimes: one
+`validated` runtime, which is the default, and any number of `dev` runtimes.
+The engine keeps its own license and checks; the repository hooks exclude
+`engine/` so they do not rewrite imported source.
 
 ## Quick start
 
-Both wheels are built from the same commit, against the runtime in the lock
-(Python 3.11 or 3.12, MetaX Torch `2.13.0+metax3.10.1.3`, the MetaX SDK,
-`cmake_maca` on `PATH`, and `requirements/build.txt`). The default build uses
-the precompiled provider; add `--provider source` to both commands to build the
-backend kernels from source instead. Keep the wheel directory outside the
-checkout and empty.
+Both wheels are built from the same commit, against the validated runtime in
+the lock (Python 3.11 or 3.12, MetaX Torch `2.13.0+metax3.10.1.3`, the MetaX
+SDK, `cmake_maca` on `PATH`, and `requirements/build.txt`). The default build
+uses the precompiled provider; add `--provider source` to both commands to
+build the backend kernels from source instead. Keep the wheel directory
+outside the checkout and empty.
 
 ```sh
 python tools/kernvane.py plan
@@ -36,6 +38,10 @@ python tools/kernvane.py build --output ../kernvane-wheels --jobs 2
 python -m pip install --no-index --no-deps ../kernvane-wheels/*.whl
 python -m pip check
 ```
+
+A `dev` runtime from the lock is selected with `--runtime`. The
+[stack guide](docs/developing/kernvane_stack.md) describes the environment,
+dependency and provider setup it needs.
 
 Smoke test on an allocated device, with a read-only checkpoint already on the
 machine (the launcher binds to loopback by default):
