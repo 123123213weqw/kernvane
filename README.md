@@ -104,5 +104,7 @@ python -m pytest -q tests/attention
 ## License
 
 Apache-2.0, as found in the [LICENSE](./LICENSE) file. The repository contains
-vLLM and vLLM-metax source under the same license; their upstream history,
-notices and source identities are retained.
+vLLM and vLLM-metax source under the same license; their upstream notices and
+source identities are retained. The baseline is imported as a single root
+commit; `kernvane.lock.json` pins the upstream commits and the expected build
+runtime.

@@ -3,8 +3,9 @@
 Kernvane is a community project for inference performance engineering,
 starting with C500 on the upstream 0.33 development baseline. It builds on the
 [MetaX plugin](https://github.com/MetaX-MACA/vLLM-metax), not an official MetaX
-release or a fork of the vLLM core repository. The upstream history and license
-are retained.
+release or a fork of the vLLM core repository. The upstream license and source
+identities are retained; the baseline is imported as a single commit and
+`kernvane.lock.json` pins the upstream commits.
 
 ## Baseline and branches
 
